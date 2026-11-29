@@ -95,7 +95,7 @@ def test_reply_modes_isolation_repetition_freeze_and_revoke(store):
     async def run():
         rows = samples()
         extra_texts = [
-            '笑死 这也太离谱了吧',
+            '笑死 这也太离谱了啊',
             '好了 收工',
             '就这啊 差点信了',
             '先摸会儿鱼再说',
@@ -103,7 +103,8 @@ def test_reply_modes_isolation_repetition_freeze_and_revoke(store):
             '这波属实没绷住',
         ]
         # Keep exactly 10 messages per member while giving 6 distinct non-trivial example texts
-        replace_indices = [0, 2, 4, 12, 14, 22]
+        # (and leave '吧' messages untouched in other indices so the '吧' trait remains supported).
+        replace_indices = [2, 4, 7, 12, 14, 22]
         for row_idx, text in zip(replace_indices, extra_texts):
             old = rows[row_idx]
             rows[row_idx] = source(f'extra-ex-{row_idx}', old['member'], stamp=old['timestamp'], content=text)
