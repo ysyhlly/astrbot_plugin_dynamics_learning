@@ -1152,7 +1152,11 @@ class DynamicsLearning(Star):
                 if self.config.get("scene_learning_enabled", False)
                 else []
             )
-            + (["expression_style_v1"] if self.config.get("expression_style_enabled", False) else []),
+            + (
+                ["expression_style_v1", "expression_style_v2"]
+                if self.config.get("expression_style_enabled", False)
+                else []
+            ),
         }
 
     def get_scene_context(self, **scope):
@@ -1172,7 +1176,9 @@ class DynamicsLearning(Star):
             or not self.engine
             or self.closed
             or not isinstance(record, dict)
-            or not self.engine.expression_feedback_enabled(record.get("scope", ""), record.get("persona"))
+            or not self.engine.expression_feedback_enabled(
+                record.get("scope", ""), record.get("persona"), persona_id=record.get("persona_id", "")
+            )
         ):
             return False
         try:

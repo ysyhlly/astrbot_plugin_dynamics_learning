@@ -17,7 +17,41 @@ class MalformedModelResponse(ValueError):
 CATEGORIES = {"expression_example", "style", "typing_habit", "preference", "jargon", "affection", "relationship", "state", "decision_guidance", "participation"}
 CATEGORIES |= {'scene_pattern', 'scene_adjustment', 'expression_style', 'expression_adjustment'}
 MEMBER_PROFILES = {"expression_example", "style", "typing_habit", "preference"}
+PERSONA_ID_DECOUPLED_CATEGORIES = frozenset({
+    "expression_style",
+    "expression_adjustment",
+    "scene_pattern",
+    "scene_adjustment",
+    "expression_example",
+})
+_UNBOUND_PERSONA_SENTINELS = frozenset({"", "__none__", "[%None]"})
 PERSONALITY_POLICY = "Bot 原始性格、身份、价值观和自身喜恶固定。成员资料只描述对应群友；可在原有人设内调整措辞和交流方式，不模仿或继承群友的性格、立场和喜恶。好感、短期状态和接话策略也不能改写自身性格。"
+
+
+def clean_persona_id(raw) -> str:
+    value = str(raw or "").strip()[:256]
+    return "" if value in _UNBOUND_PERSONA_SENTINELS else value
+
+
+def event_persona_id(event) -> str:
+    if not isinstance(event, dict):
+        return ""
+    direct = clean_persona_id(event.get("persona_id"))
+    if direct:
+        return direct
+    ctx = event.get("context")
+    if isinstance(ctx, dict):
+        cs = ctx.get("character_scope")
+        if isinstance(cs, dict):
+            return clean_persona_id(cs.get("persona_id"))
+    return ""
+
+
+def storage_persona_key(category: str, persona: str, persona_id: str = "") -> str:
+    pid = clean_persona_id(persona_id)
+    if category in PERSONA_ID_DECOUPLED_CATEGORIES and pid:
+        return pid
+    return str(persona or "")
 
 
 def is_free_text_typing_habit(category, value):
@@ -117,8 +151,20 @@ def candidate(raw, events, current):
         raise ValueError("evidence not in supplied batch")
     evidence = [by_id[i] for i in dict.fromkeys(ids)]
     scope, persona = evidence[0]["scope"], evidence[0]["persona"]
-    if any((e["scope"], e["persona"]) != (scope, persona) for e in evidence):
-        raise ValueError("mixed scope or persona")
+    logical_pids = {pid for e in evidence for pid in (event_persona_id(e),) if pid}
+    if category in PERSONA_ID_DECOUPLED_CATEGORIES:
+        if any(e["scope"] != scope for e in evidence):
+            raise ValueError("mixed scope or persona")
+        if len(logical_pids) > 1:
+            raise ValueError("mixed scope or persona")
+        if not logical_pids and any(e["persona"] != persona for e in evidence):
+            raise ValueError("mixed scope or persona")
+        logical_pid = next(iter(logical_pids), "")
+    else:
+        if any((e["scope"], e["persona"]) != (scope, persona) for e in evidence):
+            raise ValueError("mixed scope or persona")
+        logical_pid = next(iter(logical_pids), "") if len(logical_pids) == 1 else ""
+    bound_persona = storage_persona_key(category, persona, logical_pid)
     member = text(raw.get("member", ""), "member", empty=True)
     if category in {"relationship", "state", "affection"} | MEMBER_PROFILES and not member:
         raise ValueError("member required")
@@ -216,9 +262,11 @@ def candidate(raw, events, current):
     days = number(raw.get("days", 30), "days", 1, 90)
     if category == "state":
         days = min(days, 1)
-    result = dict(scope=scope, persona=persona, member=member, category=category, key=key, value=value,
+    result = dict(scope=scope, persona=bound_persona, member=member, category=category, key=key, value=value,
                 reason=text(raw.get("reason"), "reason", 1500), evidence=evidence,
                 baseline=baseline, host_version=host_version, days=days)
+    if logical_pid:
+        result["persona_id"] = logical_pid
     if category in MEMBER_PROFILES:
         result['profile_policy'] = 1
     if category in {'scene_pattern', 'scene_adjustment'}:

@@ -7,7 +7,7 @@ import re
 import time
 from collections import defaultdict
 
-from .contract import digest, encode
+from .contract import digest, encode, event_persona_id
 
 EMOJI = re.compile('[\U0001f300-\U0001faff\u2600-\u27bf]|\\[[^\\[\\]\n]{1,12}\\]')
 
@@ -74,8 +74,12 @@ def example_value(context, expression):
 def valid_pair(context, expression):
     if not all(e.get('context', {}).get('source_verified') for e in (context, expression)):
         return False
-    if (context['scope'], context['persona']) != (expression['scope'], expression['persona']) or context['member'] == expression['member']:
+    if context['scope'] != expression['scope'] or context['member'] == expression['member']:
         return False
+    if context['persona'] != expression['persona']:
+        cpid, epid = event_persona_id(context), event_persona_id(expression)
+        if not (cpid and cpid == epid):
+            return False
     gap = expression['timestamp'] - context['timestamp']
     target = expression['context'].get('reply_to') or expression['context'].get('previous_id')
     return 0 <= gap <= 300 and target == context['message_id'] and context['text'] != expression['text']
@@ -164,33 +168,57 @@ class Profiles:
                 if raw:
                     self._join(json.loads(raw[0]), target)
 
-    def sources(self, scope, persona, member='', days=30):
+    @staticmethod
+    def _persona_list(persona, personas=None):
+        items = [str(p) for p in (personas or ()) if p]
+        if persona and str(persona) not in items:
+            items.insert(0, str(persona))
+        return list(dict.fromkeys(items))
+
+    def sources(self, scope, persona, member='', days=30, personas=None):
+        p_list = self._persona_list(persona, personas)
+        if not p_list:
+            return []
+        placeholders = ','.join('?' for _ in p_list)
         with self.store.lock:
-            rows = self.store.db.execute('''SELECT p.body FROM profile_messages p WHERE p.scope=? AND p.persona=?
+            rows = self.store.db.execute(f'''SELECT p.source_id, p.body FROM profile_messages p WHERE p.scope=? AND p.persona IN ({placeholders})
                 AND (?='' OR p.member=?) AND p.created>? AND NOT EXISTS (SELECT 1 FROM withdrawn_review_sources w
                 WHERE w.scope=p.scope AND w.member=p.member AND w.message_id=p.source_id)
                 ORDER BY p.created DESC,p.rowid DESC LIMIT 600''',
-                (scope, persona, member, member, time.time()-days*86400)).fetchall()
-            return [json.loads(r[0]) for r in reversed(rows)]
+                (scope, *p_list, member, member, time.time()-days*86400)).fetchall()
+            seen = set()
+            deduped = []
+            for source_id, body in rows:
+                if source_id in seen:
+                    continue
+                seen.add(source_id)
+                deduped.append(json.loads(body))
+            return list(reversed(deduped))
 
-    def sources_for_events(self, scope, persona, events):
+    def sources_for_events(self, scope, persona, events, personas=None):
         ids=list(dict.fromkeys(str(mid) for e in events for mid in (e.get('context',{}).get('message_ids') or [e['message_id']]) if mid))
+        p_list = self._persona_list(persona, personas)
+        if not ids or not p_list:
+            return {}
+        p_placeholders = ','.join('?' for _ in p_list)
         with self.store.lock:
             result={}
             for offset in range(0,len(ids),400):
                 batch=ids[offset:offset+400]
-                rows=self.store.db.execute('''SELECT p.source_id,p.body FROM profile_messages p
-                    WHERE p.scope=? AND p.persona=? AND NOT EXISTS (SELECT 1 FROM withdrawn_review_sources w
+                rows=self.store.db.execute(f'''SELECT p.source_id,p.body FROM profile_messages p
+                    WHERE p.scope=? AND p.persona IN ({p_placeholders}) AND NOT EXISTS (SELECT 1 FROM withdrawn_review_sources w
                     WHERE w.scope=p.scope AND w.member=p.member AND w.message_id=p.source_id)
-                    AND p.source_id IN ('''+','.join('?' for _ in batch)+')', (scope,persona,*batch)).fetchall()
-                result.update({r[0]:json.loads(r[1]) for r in rows})
+                    AND p.source_id IN ('''+','.join('?' for _ in batch)+') ORDER BY p.created DESC,p.rowid DESC', (scope,*p_list,*batch)).fetchall()
+                for r in rows:
+                    if r[0] not in result:
+                        result[r[0]] = json.loads(r[1])
             return result
 
-    def bundle(self, scope, persona, member=''):
-        rows = self.sources(scope, persona, member)[-100:] if member else self.sources(scope, persona)
+    def bundle(self, scope, persona, member='', personas=None):
+        rows = self.sources(scope, persona, member, personas=personas)[-100:] if member else self.sources(scope, persona, personas=personas)
         if member and rows:
             ids=[e['context'].get('reply_to') or e['context'].get('previous_id') for e in rows]
-            contexts=self.sources_for_events(scope,persona,[{'context':{'message_ids':[i for i in ids if i]},'message_id':''}])
+            contexts=self.sources_for_events(scope,persona,[{'context':{'message_ids':[i for i in ids if i]},'message_id':''}], personas=personas)
             rows=sorted({e['id']:e for e in [*rows,*contexts.values()]}.values(),key=lambda e:e['timestamp'])
         by_id = {e['message_id']: e for e in rows}
         grouped = defaultdict(list)
@@ -225,15 +253,17 @@ class Profiles:
         return {'examples': sorted(accepted, key=lambda p: p['score'], reverse=True)[:40],
                 'statistics': {m: statistics(es[-100:]) for m, es in grouped.items()}, 'sources': rows}
 
-    def proposals(self, scope, persona):
-        bundle = self.bundle(scope, persona)
+    def proposals(self, scope, persona, personas=None):
+        p_list = self._persona_list(persona, personas)
+        bundle = self.bundle(scope, persona, personas=p_list)
         output = []
+        p_placeholders = ','.join('?' for _ in p_list)
         with self.store.lock:
             existing_examples = {
                 r[0]
                 for r in self.store.db.execute(
-                    "SELECT json_extract(body,'$.key') FROM proposals WHERE scope=? AND persona=? AND json_extract(body,'$.category')='expression_example'",
-                    (scope, persona),
+                    f"SELECT json_extract(body,'$.key') FROM proposals WHERE scope=? AND persona IN ({p_placeholders}) AND json_extract(body,'$.category')='expression_example'",
+                    (scope, *p_list),
                 )
             }
             habits_by_member = {}

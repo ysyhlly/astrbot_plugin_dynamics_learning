@@ -6,7 +6,16 @@ import time
 from dataclasses import dataclass, field
 
 from ..series_panels import find_provider_silently
-from .contract import MODEL_INPUT_LIMIT, candidate, digest, encode, policy_allowed
+from .contract import (
+    MODEL_INPUT_LIMIT,
+    PERSONA_ID_DECOUPLED_CATEGORIES,
+    candidate,
+    clean_persona_id,
+    digest,
+    encode,
+    event_persona_id,
+    policy_allowed,
+)
 
 DEFER_FINGERPRINT = "review_defer_fingerprint"
 REVIEW_EVIDENCE_VERSION = 1
@@ -70,6 +79,16 @@ def _evidence_record(row):
     return {key: value for key, value in row.items() if key != "received_at"}
 
 
+def _evidence_persona_matches(row, proposal):
+    if row.get("persona") == proposal["persona"]:
+        return True
+    if proposal.get("category") not in PERSONA_ID_DECOUPLED_CATEGORIES:
+        return False
+    prop_pid = clean_persona_id(proposal.get("persona_id")) or clean_persona_id(proposal.get("persona"))
+    row_pid = event_persona_id(row)
+    return bool(prop_pid and row_pid and row_pid == prop_pid)
+
+
 def _scoped_evidence(proposal):
     evidence = proposal.get("evidence", [])
     scoped = bool(evidence) and all(
@@ -77,7 +96,7 @@ def _scoped_evidence(proposal):
         and isinstance(row.get("id"), str)
         and isinstance(row.get("message_id"), str)
         and row.get("scope") == proposal["scope"]
-        and row.get("persona") == proposal["persona"]
+        and _evidence_persona_matches(row, proposal)
         for row in evidence
     )
     if not scoped:
@@ -195,6 +214,11 @@ def review_context(engine, proposal, instruction):
             target_material,
         ]
     )
+    persona_ok = live_persona == persona or (
+        category in PERSONA_ID_DECOUPLED_CATEGORIES
+        and hasattr(engine, "persona_matches")
+        and engine.persona_matches(scope, persona, live_persona, entry_persona_id=proposal.get("persona_id", ""))
+    )
     return ReviewContext(
         provider_id,
         model,
@@ -211,7 +235,7 @@ def review_context(engine, proposal, instruction):
             and base_valid
             and mode in {"llm", "llm_then_human"}
             and proposal["mode"] != "auto"
-            and live_persona == persona
+            and persona_ok
         ),
         scoped,
     )

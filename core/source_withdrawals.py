@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Mapping
 
-from .contract import encode
+from .contract import encode, event_persona_id
 
 
 def recall_source(event):
@@ -114,13 +114,11 @@ class SourceWithdrawals:
         db = self.store.db
         source_rows_durable = False
         for evidence in remaining:
-            if not isinstance(evidence, dict) or (
-                evidence.get("scope"),
-                evidence.get("persona"),
-            ) != (
-                proposal["scope"],
-                proposal["persona"],
-            ):
+            if not isinstance(evidence, dict) or evidence.get("scope") != proposal["scope"]:
+                continue
+            ev_persona = evidence.get("persona")
+            ev_pid = event_persona_id(evidence)
+            if ev_persona != proposal["persona"] and not (ev_pid and ev_pid in {proposal["persona"], proposal.get("persona_id")}):
                 continue
             event = self._authoritative_source(evidence)
             if (

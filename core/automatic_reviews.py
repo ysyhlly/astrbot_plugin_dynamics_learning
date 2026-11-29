@@ -9,7 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .. import series_panels
-from .contract import MODEL_INPUT_LIMIT, MalformedModelResponse, encode, review_result
+from .contract import MODEL_INPUT_LIMIT, PERSONA_ID_DECOUPLED_CATEGORIES, MalformedModelResponse, encode, review_result
 from .model_projection import REVIEW_BATCH_PAYLOAD_BUDGET, build_batch_review_payload, utf8_len
 from .review_batches import ReviewDeferred, ReviewUnavailable
 from .store import Conflict
@@ -217,10 +217,16 @@ class AutomaticReviews:
             mode = self.engine.proposal_mode(p) if hasattr(self.engine, "proposal_mode") else self.engine.mode(p["category"])
         except ValueError:
             return False
+        current_p = self.engine.current_personas.get(p["scope"], p["persona"])
+        persona_ok = current_p == p["persona"] or (
+            p.get("category") in PERSONA_ID_DECOUPLED_CATEGORIES
+            and hasattr(self.engine, "persona_matches")
+            and self.engine.persona_matches(p["scope"], p["persona"], current_p, entry_persona_id=p.get("persona_id", ""))
+        )
         return (
             first_review(p)
             and self.engine.allowed(p["scope"])
-            and self.engine.current_personas.get(p["scope"], p["persona"]) == p["persona"]
+            and persona_ok
             and mode in {"llm", "llm_then_human"}
             and p["created"] + p["days"] * 86400 > time.time()
             and self.store.review_claim(p["id"]) is None

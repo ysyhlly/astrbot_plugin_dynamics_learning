@@ -3,14 +3,20 @@ from contextlib import closing
 import json
 import sqlite3
 import time
-from .contract import policy_allowed
+from .contract import PERSONA_ID_DECOUPLED_CATEGORIES, policy_allowed
 
 
 def stale_reason(engine,p):
     if not policy_allowed(p):
         return 'policy_invalid'
-    if engine.current_personas.get(p['scope'],p['persona'])!=p['persona']:
-        return 'persona_changed'
+    current_p = engine.current_personas.get(p['scope'], p['persona'])
+    if current_p != p['persona']:
+        if not (
+            p.get('category') in PERSONA_ID_DECOUPLED_CATEGORIES
+            and hasattr(engine, 'persona_matches')
+            and engine.persona_matches(p['scope'], p['persona'], current_p, entry_persona_id=p.get('persona_id', ''))
+        ):
+            return 'persona_changed'
     if p['created']+p['days']*86400<=time.time():
         return 'expired'
     with engine.store.lock:

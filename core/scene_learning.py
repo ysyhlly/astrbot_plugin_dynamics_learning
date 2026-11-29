@@ -5,7 +5,7 @@ import asyncio
 import time
 from collections import defaultdict
 
-from .contract import candidate, digest, encode
+from .contract import candidate, clean_persona_id, digest, encode
 from .model_projection import format_system_prompt
 from .scenes import ANALYZE_SCENES, DISAMBIGUATE, SCENE_CATEGORIES, episodes, scene_labels, select_patterns
 
@@ -15,45 +15,71 @@ class SceneLearning:
         self.engine = engine
         self.recent = {}
 
-    def enabled(self, scope, persona=None):
+    def enabled(self, scope, persona=None, persona_id=''):
         e = self.engine
-        return (e.allowed(scope) and ':GroupMessage:' in scope and e.config.get('scene_learning_enabled', False)
-                and (persona is None or e.current_personas.get(scope) == persona))
+        if not (e.allowed(scope) and ':GroupMessage:' in scope and e.config.get('scene_learning_enabled', False)):
+            return False
+        if persona is None and not persona_id:
+            return True
+        current_p = e.current_personas.get(scope)
+        if current_p:
+            if persona and current_p == persona:
+                return True
+            if hasattr(e, 'persona_matches'):
+                return e.persona_matches(scope, persona or '', current_p, entry_persona_id=persona_id)
+            return False
+        resolved_pid = e.resolve_persona_id(scope, persona or '', persona_id=persona_id) if hasattr(e, 'resolve_persona_id') else clean_persona_id(persona_id)
+        return bool(resolved_pid or persona)
 
-    def context(self, *, scope, persona, member, scene=None, frozen=None, query='', **_):
+    def context(self, *, scope, persona, member, persona_id='', scene=None, frozen=None, query='', **_):
+        e = self.engine
+        logical_pid = e.resolve_persona_id(scope, persona, persona_id=persona_id) if hasattr(e, 'resolve_persona_id') else clean_persona_id(persona_id)
         result = {'schema_version': 1, 'scope': scope, 'persona': persona, 'member': member, 'items': [], 'versions': []}
-        if not self.enabled(scope, persona):
+        if logical_pid:
+            result['persona_id'] = logical_pid
+        if not self.enabled(scope, persona, persona_id=logical_pid):
             return result
         now = time.time()
-        pair_entries = self.engine._entries_for(scope, persona) if hasattr(self.engine, '_entries_for') else self.engine.cache
+        pair_entries = (
+            e._entries_for_logical_persona(
+                scope, persona, persona_id=logical_pid, categories=('scene_pattern', 'scene_adjustment')
+            )
+            if hasattr(e, '_entries_for_logical_persona')
+            else (e._entries_for(scope, persona) if hasattr(e, '_entries_for') else e.cache)
+        )
+        matches_persona = (
+            (lambda row: e.persona_matches(scope, row['persona'], persona, entry_persona_id=row.get('persona_id', ''), target_persona_id=logical_pid))
+            if hasattr(e, 'persona_matches')
+            else (lambda row: row['persona'] == persona)
+        )
         if frozen is not None:
             if not isinstance(frozen, list) or len(frozen) > 1:
                 return result
             wanted = {(r.get('source_id'), r.get('revision')) for r in frozen if isinstance(r, dict)}
-            selected = [row for row in pair_entries if row['scope'] == scope and row['persona'] == persona
+            selected = [row for row in pair_entries if row['scope'] == scope and matches_persona(row)
                         and row['category'] == 'scene_pattern' and row.get('scene_policy') == 1 and not row['member']
                         and row['active'] and row['expires'] > now and (row['proposal_id'], row['revision']) in wanted]
         else:
-            selected = select_patterns(pair_entries, scope, persona, scene, now, self.recent, query)
-        total_budget = self.engine.reply_projection_budget() if hasattr(self.engine, 'reply_projection_budget') else 6000
-        if frozen is None and hasattr(self.engine, '_turn_budget_remaining'):
-            cap = min(3200, self.engine._turn_budget_remaining(scope, persona, member, query, include_scene=False))
+            selected = select_patterns(pair_entries, scope, persona, scene, now, self.recent, query, persona_matches=matches_persona)
+        total_budget = e.reply_projection_budget() if hasattr(e, 'reply_projection_budget') else 6000
+        if frozen is None and hasattr(e, '_turn_budget_remaining'):
+            cap = min(3200, e._turn_budget_remaining(scope, persona, member, query, include_scene=False))
         else:
             cap = min(3200, total_budget)
-        for e in selected[:1]:
-            value = {k: e['value'][k] for k in ('scene', 'method', 'conditions', 'avoid', 'examples', 'support')}
-            item = {'source_id': e['proposal_id'], 'revision': e['revision'], 'member': '', 'category': 'scene_pattern',
-                    'source_umo': scope, 'source_uids': e.get('source_uids', []),
-                    'provenance_complete': e.get('provenance_complete', False), 'expires': e['expires'], 'value': value}
+        for row in selected[:1]:
+            value = {k: row['value'][k] for k in ('scene', 'method', 'conditions', 'avoid', 'examples', 'support')}
+            item = {'source_id': row['proposal_id'], 'revision': row['revision'], 'member': '', 'category': 'scene_pattern',
+                    'source_umo': scope, 'source_uids': row.get('source_uids', []),
+                    'provenance_complete': row.get('provenance_complete', False), 'expires': row['expires'], 'value': value}
             item_len = len(encode(item))
             if frozen is None and item_len > cap and value.get('examples'):
                 item = {**item, 'value': {**value, 'examples': []}}
                 item_len = len(encode(item))
             if item_len <= cap:
                 result['items'].append(item)
-                result['versions'].append(e['proposal_id'])
-                if frozen is None and hasattr(self.engine, '_record_turn_budget'):
-                    self.engine._record_turn_budget(scope, persona, member, query, scene=item_len)
+                result['versions'].append(row['proposal_id'])
+                if frozen is None and hasattr(e, '_record_turn_budget'):
+                    e._record_turn_budget(scope, persona, member, query, scene=item_len)
         return result
 
     async def disambiguate(self, *, scope, persona, member, turn_id, text, context=None, **_):
@@ -81,16 +107,23 @@ class SceneLearning:
         except Exception:
             return {}
 
-    def _sources(self, scope, persona):
+    def _sources(self, scope, persona, persona_id=''):
         store = self.engine.store
-        rows = store.profiles.sources(scope, persona)
+        aliases = (
+            self.engine.persona_aliases(scope, persona, persona_id=persona_id)
+            if hasattr(self.engine, 'persona_aliases')
+            else {persona}
+        )
+        rows = store.profiles.sources(scope, persona, personas=aliases)
         # Resolve missing explicit parents, at most five hops, within retained native sources.
         found = {e['message_id']: e for e in rows}
         for _ in range(5):
             missing = {e.get('context', {}).get('reply_to') for e in found.values()} - set(found) - {None, ''}
             if not missing:
                 break
-            additions = store.profiles.sources_for_events(scope, persona, [{'message_id': x} for x in missing])
+            additions = store.profiles.sources_for_events(
+                scope, persona, [{'message_id': x} for x in missing], personas=aliases
+            )
             if not additions:
                 break
             found.update(additions)
@@ -124,7 +157,10 @@ class SceneLearning:
                     return
                 token = e.scope_token(scope)
                 self.recent = await asyncio.to_thread(e.store.scenes.recent)
-            sources = await asyncio.to_thread(self._sources, scope, persona)
+            logical_pid = e.resolve_persona_id(scope, persona) if hasattr(e, 'resolve_persona_id') else ''
+            storage_key = logical_pid or persona
+            aliases = e.persona_aliases(scope, persona, persona_id=logical_pid) if hasattr(e, 'persona_aliases') else {persona}
+            sources = await asyncio.to_thread(self._sources, scope, persona, logical_pid)
             pairs = episodes(sources)
             # Preserve the latest complete episodes within the model's input limit.
             while len(encode(pairs)) > 70000:
@@ -132,7 +168,9 @@ class SceneLearning:
             fingerprint = digest(pairs)
             def previous():
                 with e.store.lock:
-                    row = e.store.db.execute('SELECT fingerprint FROM scene_analysis WHERE scope=? AND persona=?', (scope, persona)).fetchone()
+                    row = e.store.db.execute('SELECT fingerprint FROM scene_analysis WHERE scope=? AND persona=?', (scope, storage_key)).fetchone()
+                    if row is None and storage_key != persona:
+                        row = e.store.db.execute('SELECT fingerprint FROM scene_analysis WHERE scope=? AND persona=?', (scope, persona)).fetchone()
                     return row[0] if row else None
             if len(pairs) >= 3 and fingerprint != await asyncio.to_thread(previous):
                 ids = {identity for pair in pairs for identity in pair['source_ids']}
@@ -167,12 +205,12 @@ class SceneLearning:
                                 return
                             for data in new:
                                 e.store.propose(data, e.mode('scene_pattern'), 'llm:scene-analysis')
-                            e.store.db.execute('INSERT OR REPLACE INTO scene_analysis VALUES(?,?,?)', (scope, persona, fingerprint))
+                            e.store.db.execute('INSERT OR REPLACE INTO scene_analysis VALUES(?,?,?)', (scope, storage_key, fingerprint))
                     await e.review_write(commit)
             await self.propose_adjustments(scope, persona, token)
             # Retry deferred/failed scene reviews on subsequent cycles, without bypassing claims.
             pending = await asyncio.to_thread(
-                e.store.pending_proposals_by_categories, scope, persona, SCENE_CATEGORIES, 64
+                e.store.pending_proposals_by_categories, scope, persona, SCENE_CATEGORIES, 64, aliases
             )
             managed = await e.automatic_reviews.enqueue(pending)
             pending_ids = []
@@ -195,7 +233,8 @@ class SceneLearning:
 
     async def propose_adjustments(self, scope, persona, token, expression=False):
         e = self.engine
-        facts = await asyncio.to_thread(e.store.scenes.adjustment_evidence, scope, persona)
+        aliases = e.persona_aliases(scope, persona) if hasattr(e, 'persona_aliases') else {persona}
+        facts = await asyncio.to_thread(e.store.scenes.adjustment_evidence, scope, persona, aliases)
         groups = defaultdict(list)
         for fact in facts:
             for ref in fact['context']['scene_feedback']['targets']:

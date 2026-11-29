@@ -21,8 +21,10 @@ from .contract import (
     CATEGORIES,
     MEMBER_PROFILES,
     MODES,
+    PERSONA_ID_DECOUPLED_CATEGORIES,
     PERSONALITY_POLICY,
     candidate,
+    clean_persona_id,
     encode,
     entry_key,
     event_record,
@@ -31,6 +33,7 @@ from .contract import (
     llm_approved,
     policy_allowed,
     review_result,
+    storage_persona_key,
 )
 from .expressions import REVIEW_STYLE
 from .model_projection import (
@@ -373,6 +376,10 @@ class Engine:
         self._cache = ()
         self._cache_by_pair = {}
         self._cache_by_scope = {}
+        self._cache_by_scope_cat = {}
+        self._cache_version = 0
+        self._persona_aliases_cache = {}
+        self._logical_entries_cache = {}
         self._cache_initialized = False
         self.closed = False
         self.generation = 0
@@ -408,8 +415,10 @@ class Engine:
         self.expressions = ExpressionLearning(self)
         self.automatic_reviews = AutomaticReviews(self)
 
-    def expression_feedback_enabled(self, scope, persona=None):
-        return self.scenes.enabled(scope, persona) or self.expressions.enabled(scope, persona)
+    def expression_feedback_enabled(self, scope, persona=None, persona_id=""):
+        return self.scenes.enabled(scope, persona, persona_id=persona_id) or self.expressions.enabled(
+            scope, persona, persona_id=persona_id
+        )
 
     def _explicit_sessions(self) -> list[str]:
         return normalize_str_list(self.config.get("sessions"))
@@ -677,17 +686,179 @@ class Engine:
         self._cache = entries
         by_pair = defaultdict(list)
         by_scope = defaultdict(list)
+        by_scope_cat = defaultdict(list)
         for entry in entries:
             by_pair[(entry["scope"], entry["persona"])].append(entry)
             by_scope[entry["scope"]].append(entry)
+            by_scope_cat[(entry["scope"], entry.get("category", ""))].append(entry)
         self._cache_by_pair = {k: tuple(v) for k, v in by_pair.items()}
         self._cache_by_scope = {k: tuple(v) for k, v in by_scope.items()}
+        self._cache_by_scope_cat = {k: tuple(v) for k, v in by_scope_cat.items()}
+        self._cache_version += 1
+        self._persona_aliases_cache.clear()
+        self._logical_entries_cache.clear()
 
     def _entries_for(self, scope, persona):
         return self._cache_by_pair.get((scope, persona), ())
 
     def _entries_for_scope(self, scope):
         return self._cache_by_scope.get(scope, ())
+
+    def _entries_for_scope_category(self, scope, category):
+        return self._cache_by_scope_cat.get((scope, category), ())
+
+    def resolve_persona_id(self, scope, persona="", *, persona_id="", character_scope=None) -> str:
+        """Resolve logical persona_id (e.g. wb_natsuume_anan) independent of prompt SHA256."""
+        direct = clean_persona_id(persona_id)
+        if direct:
+            return direct
+        if isinstance(character_scope, dict):
+            from_cs = clean_persona_id(character_scope.get("persona_id"))
+            if from_cs:
+                return from_cs
+        clean_persona = clean_persona_id(persona)
+        if scope and clean_persona:
+            cs = self.character_scopes.get((scope, clean_persona))
+            if isinstance(cs, dict):
+                pid = clean_persona_id(cs.get("persona_id"))
+                if pid:
+                    return pid
+        # If caller already passed a logical persona_id directly as `persona`, recognize it.
+        if scope and clean_persona:
+            known_pids = {
+                clean_persona_id(info.get("persona_id"))
+                for (sc, _p), info in self.character_scopes.items()
+                if sc == scope and isinstance(info, dict)
+            } - {""}
+            if clean_persona in known_pids:
+                return clean_persona
+            for entry in self._entries_for_scope(scope):
+                if entry.get("persona") == clean_persona:
+                    ep = clean_persona_id(entry.get("persona_id"))
+                    if ep:
+                        return ep
+        if scope:
+            cur_p = self.current_personas.get(scope)
+            if cur_p and (not clean_persona or clean_persona == cur_p):
+                cs = self.character_scopes.get((scope, cur_p))
+                if isinstance(cs, dict):
+                    pid = clean_persona_id(cs.get("persona_id"))
+                    if pid:
+                        return pid
+        shared = clean_persona_id(self.shared_persona_id())
+        if shared:
+            # Do not override a persona explicitly bound to a different logical persona_id.
+            if scope and clean_persona:
+                bound = self.character_scopes.get((scope, clean_persona))
+                bound_pid = clean_persona_id(bound.get("persona_id")) if isinstance(bound, dict) else ""
+                if bound_pid and bound_pid != shared:
+                    return bound_pid
+            return shared
+        if scope:
+            known_pids = {
+                clean_persona_id(info.get("persona_id"))
+                for (sc, _p), info in self.character_scopes.items()
+                if sc == scope and isinstance(info, dict)
+            } - {""}
+            if len(known_pids) == 1:
+                only_pid = next(iter(known_pids))
+                if not clean_persona or (scope, clean_persona) not in self.character_scopes:
+                    return only_pid
+        return ""
+
+    def persona_aliases(self, scope, persona="", *, persona_id="", character_scope=None) -> set[str]:
+        """Return all storage persona keys (logical persona_id + legacy SHA256 hashes) for (scope, persona_id)."""
+        clean_persona = clean_persona_id(persona)
+        logical_pid = self.resolve_persona_id(
+            scope, clean_persona, persona_id=persona_id, character_scope=character_scope
+        )
+        cs_sig = len(self.character_scopes)
+        memo_key = (self._cache_version, cs_sig, scope, clean_persona, logical_pid)
+        cached = self._persona_aliases_cache.get(memo_key)
+        if cached is not None:
+            return set(cached)
+        aliases: set[str] = set()
+        if clean_persona:
+            aliases.add(clean_persona)
+        if not logical_pid:
+            return aliases
+        aliases.add(logical_pid)
+        scope_pids: set[str] = set()
+        for (sc, p_key), info in self.character_scopes.items():
+            if sc != scope or not isinstance(info, dict):
+                continue
+            info_pid = clean_persona_id(info.get("persona_id"))
+            if info_pid:
+                scope_pids.add(info_pid)
+                if info_pid == logical_pid:
+                    aliases.add(p_key)
+        # Only inspect decoupled categories (much smaller than all scope entries).
+        for cat in PERSONA_ID_DECOUPLED_CATEGORIES:
+            for entry in self._entries_for_scope_category(scope, cat):
+                ep = clean_persona_id(entry.get("persona_id"))
+                raw_p = str(entry.get("persona") or "")
+                if not raw_p:
+                    continue
+                if ep == logical_pid or raw_p == logical_pid:
+                    aliases.add(raw_p)
+                elif not ep and (scope, raw_p) not in self.character_scopes and (not scope_pids or scope_pids == {logical_pid}):
+                    aliases.add(raw_p)
+        frozen_aliases = frozenset(aliases)
+        if len(self._persona_aliases_cache) > 256:
+            self._persona_aliases_cache.clear()
+        self._persona_aliases_cache[memo_key] = frozen_aliases
+        return set(frozen_aliases)
+
+    def persona_matches(
+        self, scope, entry_persona, target_persona, *, entry_persona_id="", target_persona_id=""
+    ) -> bool:
+        if entry_persona and target_persona and entry_persona == target_persona:
+            return True
+        t_pid = self.resolve_persona_id(scope, target_persona, persona_id=target_persona_id)
+        if not t_pid:
+            return False
+        e_pid = clean_persona_id(entry_persona_id)
+        if not e_pid:
+            if entry_persona == t_pid:
+                return True
+            cs = self.character_scopes.get((scope, entry_persona))
+            if isinstance(cs, dict):
+                e_pid = clean_persona_id(cs.get("persona_id"))
+        if e_pid:
+            return e_pid == t_pid
+        return entry_persona in self.persona_aliases(scope, target_persona, persona_id=t_pid)
+
+    def _entries_for_logical_persona(self, scope, persona, *, persona_id="", character_scope=None, categories=None):
+        logical_pid = self.resolve_persona_id(
+            scope, persona, persona_id=persona_id, character_scope=character_scope
+        )
+        cat_key = tuple(sorted(categories)) if categories is not None else None
+        memo_key = (self._cache_version, len(self.character_scopes), scope, clean_persona_id(persona), logical_pid, cat_key)
+        cached = self._logical_entries_cache.get(memo_key)
+        if cached is not None:
+            return cached
+        aliases = self.persona_aliases(scope, persona, persona_id=logical_pid, character_scope=character_scope)
+        if cat_key is not None:
+            source_iter = (e for c in cat_key for e in self._entries_for_scope_category(scope, c))
+        else:
+            source_iter = self._entries_for_scope(scope)
+        matched = []
+        for entry in source_iter:
+            ep = clean_persona_id(entry.get("persona_id"))
+            if logical_pid and ep:
+                if ep == logical_pid:
+                    matched.append(entry)
+                continue
+            if entry.get("persona") in aliases:
+                matched.append(entry)
+        result = tuple(matched)
+        if len(self._logical_entries_cache) > 256:
+            self._logical_entries_cache.clear()
+        self._logical_entries_cache[memo_key] = result
+        return result
+
+    def _expression_recent_key(self, scope, persona):
+        return self.resolve_persona_id(scope, persona) or persona
 
     def bump_projection_generation(self, scope=None):
         self.projection_generation += 1
@@ -720,10 +891,12 @@ class Engine:
             retained = [e for e in self._cache if e["scope"] != scope]
             self.cache = (*retained, *scope_entries)
             new_sig = self._scope_entry_signatures(scope_entries).get(scope)
-            self.scenes.recent = await asyncio.to_thread(self.store.scenes.recent)
-            self.expressions.recent = await asyncio.to_thread(self.store.expressions.recent)
             self.current_personas = {**await asyncio.to_thread(self.store.latest_personas), **self.current_personas}
             self.character_scopes = {**await asyncio.to_thread(self.store.native.scopes), **self.character_scopes}
+            self.scenes.recent = await asyncio.to_thread(self.store.scenes.recent)
+            self.expressions.recent = await asyncio.to_thread(
+                self.store.expressions.recent, self._expression_recent_key
+            )
             self.projection_generation += 1
             if old_sig != new_sig:
                 self.scope_projection_generations[scope] = self.scope_projection_generations.get(scope, 0) + 1
@@ -734,10 +907,12 @@ class Engine:
         self.cache = new_cache
         self._cache_initialized = True
         new_sigs = self._scope_entry_signatures(new_cache)
-        self.scenes.recent = await asyncio.to_thread(self.store.scenes.recent)
-        self.expressions.recent = await asyncio.to_thread(self.store.expressions.recent)
         self.current_personas = {**await asyncio.to_thread(self.store.latest_personas), **self.current_personas}
         self.character_scopes = {**await asyncio.to_thread(self.store.native.scopes), **self.character_scopes}
+        self.scenes.recent = await asyncio.to_thread(self.store.scenes.recent)
+        self.expressions.recent = await asyncio.to_thread(
+            self.store.expressions.recent, self._expression_recent_key
+        )
         self.projection_generation += 1
         for sc in set(old_sigs) | set(new_sigs):
             if old_sigs.get(sc) != new_sigs.get(sc):
@@ -868,7 +1043,18 @@ class Engine:
                         if scene_flags.get(row["scope"]):
                             self.store.scenes.observe(row)
                         if expr_flags.get((row["scope"], row.get("persona"))) and row.get("reply", {}).get("delivered") is True:
-                            self.store.expressions.delivered(row, cache_snapshot)
+                            row_scope = row["scope"]
+                            row_persona = row["persona"]
+                            row_pid = self.resolve_persona_id(
+                                row_scope, row_persona, character_scope=row.get("context", {}).get("character_scope")
+                            )
+                            self.store.expressions.delivered(
+                                row,
+                                cache_snapshot,
+                                persona_matches=lambda e, sc=row_scope, rp=row_persona, rpid=row_pid: self.persona_matches(
+                                    sc, e["persona"], rp, entry_persona_id=e.get("persona_id", ""), target_persona_id=rpid
+                                ),
+                            )
                             touched_expressions = True
                 for row in usage_rows:
                     try:
@@ -894,7 +1080,9 @@ class Engine:
         if touched_scenes:
             self.scenes.recent = await asyncio.to_thread(self.store.scenes.recent)
         if touched_expressions:
-            self.expressions.recent = await asyncio.to_thread(self.store.expressions.recent)
+            self.expressions.recent = await asyncio.to_thread(
+                self.store.expressions.recent, self._expression_recent_key
+            )
         for row in bind_rows.values():
             await self.social.bind(row)
 
@@ -959,7 +1147,7 @@ class Engine:
             used = int(entry["learning"]) + (int(entry["scene"]) if include_scene else 0)
         return max(0, total_budget - used)
 
-    def context(self, *, scope, persona, member, baseline, host_version, query="", character_scope=None, trace=False):
+    def context(self, *, scope, persona, member, baseline, host_version, query="", character_scope=None, persona_id="", trace=False):
         result = {"schema_version": 1, "context": "", "threshold": None, "versions": []}
         if not self.allowed(scope):
             from .reply_projection import private_material
@@ -973,16 +1161,28 @@ class Engine:
                 result["versions"] = [row["source_id"] for row in projection["items"]]
             return result
         now = time.time()
+        resolved_pid = self.resolve_persona_id(scope, persona, persona_id=persona_id, character_scope=character_scope)
         member_muted = bool(member and self.is_privacy_muted(scope, str(member)))
         allowed_members = ("",) if member_muted else ("", member)
-        rows = [
-            e
-            for e in self._entries_for(scope, persona)
-            if e["active"]
-            and e["expires"] > now
-            and e["member"] in allowed_members
-            and policy_allowed(e)
-        ]
+        seen_entry_ids = set()
+        rows = []
+        for e in self._entries_for(scope, persona):
+            if (
+                e["active"]
+                and e["expires"] > now
+                and e["member"] in allowed_members
+                and policy_allowed(e)
+            ):
+                seen_entry_ids.add(e["id"])
+                rows.append(e)
+        for e in self._entries_for_logical_persona(
+            scope, persona, persona_id=resolved_pid, character_scope=character_scope, categories=("expression_example",)
+        ):
+            if e["id"] in seen_entry_ids:
+                continue
+            if e["active"] and e["expires"] > now and e["member"] in allowed_members and policy_allowed(e):
+                seen_entry_ids.add(e["id"])
+                rows.append(e)
         pieces = []
         pieces_len = 2
         piece_limit = 1500 if self.social else 3000
@@ -992,7 +1192,9 @@ class Engine:
         reply_items = (
             []
             if member_muted
-            else member_items(self, scope, persona, member, query, trace=excluded if trace else None)
+            else member_items(
+                self, scope, persona, member, query, trace=excluded if trace else None, persona_id=resolved_pid
+            )
         )
         from .profiles import relevance
 
@@ -1462,7 +1664,9 @@ class Engine:
                     e["id"]: (e["revision"], e["active"])
                     for e in self._entries_for(scope, persona)
                 }
-                automatic = await asyncio.to_thread(self.store.profiles.proposals, scope, persona)
+                resolved_pid = self.resolve_persona_id(scope, persona)
+                aliases = self.persona_aliases(scope, persona, persona_id=resolved_pid)
+                automatic = await asyncio.to_thread(self.store.profiles.proposals, scope, persona, aliases)
                 candidates = []
                 rejected = 0
                 staged_affection = {}
@@ -1478,7 +1682,8 @@ class Engine:
                             "expression_adjustment",
                         }:
                             raise ValueError("scene proposals require the dedicated opt-in analysis path")
-                        key = entry_key(scope, persona, raw.get("member", ""), raw.get("category"), raw.get("key"))
+                        bound_persona = storage_persona_key(raw.get("category", ""), persona, resolved_pid)
+                        key = entry_key(scope, bound_persona, raw.get("member", ""), raw.get("category"), raw.get("key"))
                         if current_versions_by_id.get(key) != versions_by_id.get(key):
                             self.stale_results += 1
                             rejected += 1
@@ -2461,9 +2666,15 @@ class Engine:
                     entry = next((e for e in self.cache if e["id"] == p["entry_id"]), None)
                     superseded = p["entry_id"] in seen
                     seen.add(p["entry_id"])
+                    persona_ok = self.current_personas[p["scope"]] == p["persona"] or (
+                        p["category"] in PERSONA_ID_DECOUPLED_CATEGORIES
+                        and self.persona_matches(
+                            p["scope"], p["persona"], self.current_personas[p["scope"]], entry_persona_id=p.get("persona_id", "")
+                        )
+                    )
                     stale = (
                         superseded
-                        or self.current_personas[p["scope"]] != p["persona"]
+                        or not persona_ok
                         or p["created"] + p["days"] * 86400 <= time.time()
                         or (entry["revision"] if entry else 0) != p["base_revision"]
                         or not policy_allowed(p)
@@ -2504,11 +2715,17 @@ class Engine:
                 continue
             if p["state"] == "pending" and self.automatic_review_waiting(p, now):
                 continue
+            cur_p = self.current_personas.get(p["scope"])
+            persona_ok = cur_p == p["persona"] or (
+                cur_p is not None
+                and p["category"] in PERSONA_ID_DECOUPLED_CATEGORIES
+                and self.persona_matches(p["scope"], p["persona"], cur_p, entry_persona_id=p.get("persona_id", ""))
+            )
             if (
                 p["state"] != "pending"
                 or self.mode(p["category"]) != "llm"
                 or not self.allowed(p["scope"])
-                or self.current_personas.get(p["scope"]) != p["persona"]
+                or not persona_ok
             ):
                 continue
             scope = p["scope"]
@@ -2525,9 +2742,12 @@ class Engine:
         await asyncio.gather(*(run_scope(pids) for pids in by_scope.values()))
 
     def validate_apply(self, p, actor):
+        prop_pid = clean_persona_id(p.get("persona_id"))
         if p["category"] in {"expression_adjustment", "scene_adjustment"} and not any(
             r["scope"] == p["scope"]
-            and r["persona"] == p["persona"]
+            and self.persona_matches(
+                p["scope"], r["persona"], p["persona"], entry_persona_id=r.get("persona_id", ""), target_persona_id=prop_pid
+            )
             and r["active"]
             and r["expires"] > time.time()
             and r["proposal_id"] == p["value"]["target_id"]
@@ -2536,10 +2756,12 @@ class Engine:
         ):
             raise ValueError("adjustment target version is no longer current")
         if p["category"] in {"expression_style", "expression_adjustment"} and not self.expressions.enabled(
-            p["scope"], p["persona"]
+            p["scope"], p["persona"], persona_id=prop_pid
         ):
             raise ValueError("expression learning disabled or persona changed")
-        if p["category"] in {"scene_pattern", "scene_adjustment"} and not self.scenes.enabled(p["scope"], p["persona"]):
+        if p["category"] in {"scene_pattern", "scene_adjustment"} and not self.scenes.enabled(
+            p["scope"], p["persona"], persona_id=prop_pid
+        ):
             raise ValueError("scene learning disabled or persona changed")
         if p["state"] not in {"pending", "reviewed"} or not policy_allowed(p):
             raise ValueError("proposal unavailable")
@@ -2549,8 +2771,13 @@ class Engine:
             raise ValueError("成员资料已过期，请按新证据重新提案")
         mode = self.proposal_mode(p)
         automatic = mode == "auto" and p["category"] == "affection"
-        if self.current_personas.get(p["scope"], p["persona"]) != p["persona"]:
-            raise ValueError("角色资料已更新，请基于新回合重新生成提案")
+        current_p = self.current_personas.get(p["scope"], p["persona"])
+        if current_p != p["persona"]:
+            if not (
+                p["category"] in PERSONA_ID_DECOUPLED_CATEGORIES
+                and self.persona_matches(p["scope"], p["persona"], current_p, entry_persona_id=prop_pid)
+            ):
+                raise ValueError("角色资料已更新，请基于新回合重新生成提案")
         if automatic:
             if not self.config.get("affection_enabled", True) or self.current_personas.get(p["scope"]) != p["persona"]:
                 raise ValueError("affection disabled or current persona unavailable")

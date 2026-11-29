@@ -141,11 +141,22 @@ def item(entry, source_scope):
             'expires':entry['expires']}
 
 
-def member_items(engine, scope, persona, member, query='', budget=2600,trace=None):
+def member_items(engine, scope, persona, member, query='', budget=2600,trace=None, persona_id=''):
     source_rows = engine._entries_for(scope, persona) if hasattr(engine, '_entries_for') else engine.cache
     now = time.time()
-    rows=[e for e in source_rows if (e['scope'],e['persona'],e['member'])==(scope,persona,member)
-          and e['category'] in MEMBER_PROFILES and e['active'] and e['expires']>now and policy_allowed(e)]
+    seen_ids = set()
+    rows = []
+    for e in source_rows:
+        if (e['scope'],e['persona'],e['member'])==(scope,persona,member) and e['category'] in MEMBER_PROFILES and e['active'] and e['expires']>now and policy_allowed(e):
+            seen_ids.add(e['id'])
+            rows.append(e)
+    if hasattr(engine, '_entries_for_logical_persona'):
+        for e in engine._entries_for_logical_persona(scope, persona, persona_id=persona_id, categories=('expression_example',)):
+            if e['id'] in seen_ids or e['member'] != member:
+                continue
+            if e['active'] and e['expires'] > now and policy_allowed(e):
+                seen_ids.add(e['id'])
+                rows.append(e)
     order={'preference':0,'typing_habit':1,'style':2,'expression_example':3}
     stance_order={'boundary':0,'dislike':1,'like':2}
     rows.sort(

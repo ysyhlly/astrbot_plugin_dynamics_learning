@@ -93,7 +93,25 @@ def test_daily_schedule_requires_twenty_new_messages_and_survives_reopen(store):
 
 def test_reply_modes_isolation_repetition_freeze_and_revoke(store):
     async def run():
-        p = apply_style(store)
+        rows = samples()
+        extra_texts = [
+            '笑死 这也太离谱了吧',
+            '好了 收工',
+            '就这啊 差点信了',
+            '先摸会儿鱼再说',
+            '行 那就这么定了',
+            '这波属实没绷住',
+        ]
+        # Keep exactly 10 messages per member while giving 6 distinct non-trivial example texts
+        replace_indices = [0, 2, 4, 12, 14, 22]
+        for row_idx, text in zip(replace_indices, extra_texts):
+            old = rows[row_idx]
+            rows[row_idx] = source(f'extra-ex-{row_idx}', old['member'], stamp=old['timestamp'], content=text)
+        raw = raw_style(rows)
+        raw['value']['example_ids'] = [rows[idx]['id'] for idx in replace_indices]
+        p = store.propose(candidate(raw, rows, None), 'llm', 'test')
+        p = store.review(p['id'], {'verdict': 'approve', 'reason': 'verified', 'risks': []}, 'llm:test', p['updated'])
+        p = store.apply(p['id'], 'llm:test', p['updated'])
         engine = Engine(store, {'sessions': [SCOPE]}, None)
         engine.current_personas[SCOPE] = 'persona'
         await engine.refresh()

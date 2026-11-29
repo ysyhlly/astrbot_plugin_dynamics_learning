@@ -40,8 +40,9 @@ class SceneStore:
                 clean['refs'].append({'source_id': row['source_id'], 'revision': row['revision']})
                 if row.get('category') in {'scene_pattern', 'expression_style'}:
                     clean['refs'][-1]['category'] = row['category']
-                if isinstance(row.get('example_ids'), list):
-                    clean['refs'][-1]['example_ids'] = [s[:128] for s in row['example_ids'][:2] if isinstance(s, str)]
+                raw_ids = row.get('sample_ids') if isinstance(row.get('sample_ids'), list) else row.get('example_ids')
+                if isinstance(raw_ids, list):
+                    clean['refs'][-1]['example_ids'] = [s[:128] for s in raw_ids[:3] if isinstance(s, str)]
         if raw['stage'] == 'disambiguation':
             clean['status'] = raw.get('status') if raw.get('status') in {'succeeded', 'timeout', 'failed', 'skipped'} else 'failed'
             elapsed = raw.get('elapsed_ms', 0)
@@ -57,7 +58,7 @@ class SceneStore:
             return
         if trace.get('scope') != usage.get('scope') or trace.get('member') != usage.get('member'):
             return
-        refs = [{k: r.get(k) for k in ('source_id', 'revision', 'category', 'example_ids')} for r in usage.get('learning', [])
+        refs = [{k: r.get(k) for k in ('source_id', 'revision', 'category', 'example_ids', 'sample_ids')} for r in usage.get('learning', [])
                 if r.get('category') in {'scene_pattern', 'expression_style'}]
         self.receipt({**trace, 'stage': 'provider', 'refs': refs})
 
@@ -117,29 +118,35 @@ class SceneStore:
         self.store.db.execute('INSERT OR REPLACE INTO scene_feedback VALUES(?,?,?,?,?,?)',
                              (identity, event['scope'], event['persona'], reply_id, event['received_at'], encode(fact)))
 
-    def adjustment_evidence(self, scope, persona):
+    def adjustment_evidence(self, scope, persona, personas=None):
         result = []
+        p_list = list(dict.fromkeys(str(p) for p in (personas or (persona,)) if p)) or [persona]
+        placeholders = ','.join('?' for _ in p_list)
         with self.store.lock:
-            for row in self.store.db.execute('SELECT body,reply_id FROM scene_feedback WHERE scope=? AND persona=? ORDER BY created DESC LIMIT 100', (scope, persona)):
-                fact = json.loads(row[0])
+            for row in self.store.db.execute(
+                f'SELECT persona,body,reply_id FROM scene_feedback WHERE scope=? AND persona IN ({placeholders}) ORDER BY created DESC LIMIT 100',
+                (scope, *p_list),
+            ):
+                row_persona = row[0]
+                fact = json.loads(row[1])
                 if fact['kind'] not in {'joke_correction', 'meaning_correction', 'too_formal', 'overexplaining', 'repeated_question', 'repeated_phrase'}:
                     continue
                 targets = []
                 for receipt in self.store.db.execute("SELECT body FROM scene_receipts WHERE scope=? AND persona=? AND turn_id=? AND stage='provider'",
-                                                     (scope, persona, fact['reply_turn'])):
+                                                     (scope, row_persona, fact['reply_turn'])):
                     targets.extend([x['source_id'], x['revision']] for x in json.loads(receipt[0])['refs'])
                 source = self.store.db.execute('SELECT body FROM events WHERE id=?', (fact['event_id'],)).fetchone()
                 if source is None and fact.get('message_id'):
                     source = self.store.db.execute(
                         "SELECT body FROM events WHERE scope=? AND persona=? AND json_extract(body,'$.message_id')=? ORDER BY created DESC LIMIT 1",
-                        (scope, persona, fact['message_id']),
+                        (scope, row_persona, fact['message_id']),
                     ).fetchone()
                 if source and targets:
                     event = json.loads(source[0])
                     if self.store.source_withdrawals.has_withdrawn(scope, [event]):
                         continue
                     event['context']['scene_feedback'] = {**fact, 'targets': targets, 'verified': True}
-                    delivered = self.store.db.execute("SELECT json_extract(body,'$.reply.text') FROM events WHERE scope=? AND persona=? AND json_extract(body,'$.turn_id')=? AND json_extract(body,'$.reply.message_id')=? AND json_extract(body,'$.reply.delivered')=1 ORDER BY created LIMIT 1", (scope, persona, fact['reply_turn'], row[1])).fetchone()
+                    delivered = self.store.db.execute("SELECT json_extract(body,'$.reply.text') FROM events WHERE scope=? AND persona=? AND json_extract(body,'$.turn_id')=? AND json_extract(body,'$.reply.message_id')=? AND json_extract(body,'$.reply.delivered')=1 ORDER BY created LIMIT 1", (scope, row_persona, fact['reply_turn'], row[2])).fetchone()
                     if delivered and isinstance(delivered[0], str):
                         event['context']['scene_feedback']['delivered_bot_text'] = delivered[0][:4000]
                         event['context']['scene_feedback']['attribution'] = 'Bot实际已送达文本，仅用于反馈归因，不是群友表达训练来源'

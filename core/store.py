@@ -18,6 +18,8 @@ from .affection import (
 )
 from .contract import (
     MEMBER_PROFILES,
+    PERSONA_ID_DECOUPLED_CATEGORIES,
+    clean_persona_id,
     digest,
     encode,
     entry_key,
@@ -207,6 +209,10 @@ class Store:
         self._apply_sqlite_pragmas(self.db, readonly=False)
         self.auto_vacuum_mode = int(self.db.execute("PRAGMA auto_vacuum").fetchone()[0])
         self.needs_auto_vacuum_migration = self.auto_vacuum_mode != 2
+        self._local_privacy_mutes: set[tuple[str, str]] = {
+            (str(r[0]), str(r[1]))
+            for r in self.db.execute("SELECT scope, member FROM member_privacy_mutes WHERE muted=1").fetchall()
+        }
         from .profiles import Profiles
 
         self.profiles = Profiles(self)
@@ -496,19 +502,23 @@ class Store:
                 result.append(entry)
             return result
 
-    def pending_proposals_by_categories(self, scope, persona, categories, limit=64):
+    def pending_proposals_by_categories(self, scope, persona, categories, limit=64, personas=None):
         cats = sorted(str(c) for c in categories if c)
         if not cats:
             return []
+        p_list = list(dict.fromkeys(str(p) for p in (personas or (persona,)) if p))
+        if not p_list:
+            return []
+        p_placeholders = ",".join("?" for _ in p_list)
         placeholders = ",".join("?" for _ in cats)
         with self.lock:
             rows = self.db.execute(
                 f"""SELECT p.body FROM proposals p
-                WHERE p.scope=? AND p.persona=? AND p.state IN ('pending','reviewed')
+                WHERE p.scope=? AND p.persona IN ({p_placeholders}) AND p.state IN ('pending','reviewed')
                   AND json_extract(p.body,'$.category') IN ({placeholders})
                   AND NOT EXISTS (SELECT 1 FROM review_claims c WHERE c.proposal=p.id)
                 ORDER BY p.created DESC LIMIT ?""",
-                (scope, persona, *cats, max(1, int(limit))),
+                (scope, *p_list, *cats, max(1, int(limit))),
             ).fetchall()
         return [json.loads(r[0]) for r in rows]
 
@@ -540,6 +550,12 @@ class Store:
                     AND json_extract(body,'$.category')=?""",
                     (proposal["value"]["target_id"], proposal["scope"], proposal["persona"], target_category),
                 ).fetchone()
+                if target is None and target_category in PERSONA_ID_DECOUPLED_CATEGORIES:
+                    target = self.db.execute(
+                        """SELECT body FROM entries WHERE json_extract(body,'$.proposal_id')=?
+                        AND json_extract(body,'$.scope')=? AND json_extract(body,'$.category')=?""",
+                        (proposal["value"]["target_id"], proposal["scope"], target_category),
+                    ).fetchone()
             return (json.loads(base[0]) if base else None, json.loads(target[0]) if target else None)
 
     def latest_personas(self):
@@ -1020,6 +1036,8 @@ class Store:
             entry = {
                 k: p[k] for k in ("scope", "persona", "member", "category", "key", "value", "baseline", "host_version")
             }
+            if p.get("persona_id"):
+                entry["persona_id"] = p["persona_id"]
             if "profile_policy" in p:
                 entry["profile_policy"] = p["profile_policy"]
             if "scene_policy" in p:
@@ -1143,26 +1161,27 @@ class Store:
             self.db.execute("DELETE FROM review_claims WHERE scope=?", (scope,))
             self.db.execute("DELETE FROM horizons_reflections WHERE scope=?", (scope,))
             self.db.execute("DELETE FROM member_privacy_mutes WHERE scope=?", (scope,))
+            self._local_privacy_mutes = {pair for pair in self._local_privacy_mutes if pair[0] != str(scope)}
             self.db.execute("DELETE FROM llm_usage_stats WHERE scope=?", (scope,))
 
     def set_local_privacy_mute(self, scope: str, member: str, muted: bool, *, actor: str = "") -> dict:
         now = time.time()
+        pair = (str(scope), str(member))
         with self.transaction():
             self.db.execute(
                 "INSERT OR REPLACE INTO member_privacy_mutes(scope,member,muted,updated,actor) VALUES(?,?,?,?,?)",
-                (str(scope), str(member), 1 if muted else 0, now, str(actor or "")),
+                (pair[0], pair[1], 1 if muted else 0, now, str(actor or "")),
             )
-        return {"scope": str(scope), "member": str(member), "muted": bool(muted), "updated": now}
+            if muted:
+                self._local_privacy_mutes.add(pair)
+            else:
+                self._local_privacy_mutes.discard(pair)
+        return {"scope": pair[0], "member": pair[1], "muted": bool(muted), "updated": now}
 
     def is_local_privacy_muted(self, scope: str, member: str) -> bool:
         if not scope or not member:
             return False
-        with self.lock:
-            row = self.db.execute(
-                "SELECT muted FROM member_privacy_mutes WHERE scope=? AND member=?",
-                (str(scope), str(member)),
-            ).fetchone()
-            return bool(row and int(row[0]) == 1)
+        return (str(scope), str(member)) in self._local_privacy_mutes
 
     def count_member_corrections_today(self, scope: str, actor: str) -> int:
         cutoff = time.time() - 86400
@@ -1482,6 +1501,15 @@ class Store:
                 rows = self.db.execute(
                     "SELECT body FROM proposals WHERE state IN ('pending','reviewed')"
                 ).fetchall()
+            native_scopes = self.native.scopes()
+            def _logical_pid(sc, per, explicit=""):
+                pid = clean_persona_id(explicit)
+                if pid:
+                    return pid
+                info = native_scopes.get((sc, per))
+                if isinstance(info, dict):
+                    return clean_persona_id(info.get("persona_id"))
+                return ""
             for row in rows:
                 p = json.loads(row[0])
                 if p["id"] in active_claims:
@@ -1490,7 +1518,13 @@ class Store:
                 if include_policy_invalid and not policy_allowed(p):
                     reason = "policy_invalid"
                 elif personas.get(p["scope"]) is not None and personas.get(p["scope"]) != p["persona"]:
-                    reason = "persona_changed"
+                    same_logical = False
+                    if p.get("category") in PERSONA_ID_DECOUPLED_CATEGORIES:
+                        cur_pid = _logical_pid(p["scope"], personas.get(p["scope"]))
+                        prop_pid = _logical_pid(p["scope"], p["persona"], p.get("persona_id", ""))
+                        same_logical = bool(cur_pid and (prop_pid == cur_pid or p["persona"] == cur_pid))
+                    if not same_logical:
+                        reason = "persona_changed"
                 elif p["created"] + p["days"] * 86400 <= stamp:
                     reason = "expired"
                 elif include_revision_changed:
