@@ -1,4 +1,10 @@
-# astrbot_plugin_dynamics_learning v2.0.0
+# astrbot_plugin_dynamics_learning v2.1.0
+
+## v2.1.0 — 2026-12-01
+
+- **逻辑 `persona_id` 解耦与表达样本逐轮轮换**：表达学习与提案按逻辑 `persona_id` 解耦，避免改名或跨群别名丢失风格资产；每轮自动从高分样本池轮换抽取多样化参考样例并排除近 3 轮已用样例。
+- **性能热修与 2GB 低内存优化**：缓存样本池并截断长池打分切片，显著降低主线程 CPU 抖动与常驻内存占用，加固存储与自动审查链路。
+- **Wave 1–3 生态联动**：接入群间事件总线订阅、黑话热度指标、共读反思钩子、`/my_impression` 个人印象卡、黑话/纠错命令及 `series_panels.py` Star stub 修复。
 
 ## v2.0.0 — 2026-11-26
 
